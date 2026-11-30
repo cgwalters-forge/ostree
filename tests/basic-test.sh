@@ -19,7 +19,7 @@
 
 set -euo pipefail
 
-echo "1..$((91 + ${extra_basic_tests:-0}))"
+echo "1..$((93 + ${extra_basic_tests:-0}))"
 
 CHECKOUT_U_ARG=""
 CHECKOUT_H_ARGS="-H"
@@ -1207,6 +1207,62 @@ else
     echo "ok # SKIP whiteouts do not work, are you using aufs?"
     echo "ok # SKIP whiteouts do not work, are you using aufs?"
 fi
+
+# Ensure that a union checkout of a directory does not follow a pre-existing
+# symlink of the same name (e.g. from a previous checkout of a malicious
+# commit) and write content outside the checkout directory.
+cd ${test_tmpdir}
+rm -rf symlink-union-parent symlink-union-base symlink-union-ext co-dir symlink-union-err.txt
+mkdir -p symlink-union-parent/preciousdir
+echo precious > symlink-union-parent/preciousdir/keep.txt
+mkdir symlink-union-base
+ln -s ../symlink-union-parent/preciousdir symlink-union-base/adir
+mkdir -p symlink-union-ext/adir
+echo pwned > symlink-union-ext/adir/new.txt
+echo overwritten > symlink-union-ext/adir/keep.txt
+$OSTREE --repo=repo commit ${COMMIT_ARGS} -b symlink-union-base \
+    --tree=dir=symlink-union-base -s 'base with symlink'
+$OSTREE --repo=repo commit ${COMMIT_ARGS} -b symlink-union-ext \
+    --tree=dir=symlink-union-ext -s 'ext with directory'
+$OSTREE --repo=repo checkout -U symlink-union-base co-dir
+# The symlink resolves within co-dir, where its target does not exist
+if $OSTREE --repo=repo checkout -U --union symlink-union-ext co-dir 2>symlink-union-err.txt; then
+    fatal "union checkout of directory over symlink unexpectedly succeeded"
+fi
+assert_file_has_content symlink-union-err.txt "Following existing symlink.*No such file or directory"
+# Crucially, the symlink target outside the checkout directory must be untouched
+assert_file_has_content symlink-union-parent/preciousdir/keep.txt precious
+assert_not_has_file symlink-union-parent/preciousdir/new.txt
+rm -rf symlink-union-parent symlink-union-base symlink-union-ext co-dir symlink-union-err.txt
+echo "ok checkout union symlink"
+
+# Symlinks to directories that stay within the checkout, such as /lib -> usr/lib,
+# are followed by union checkouts, e.g. when layering packages onto a base image.
+# Absolute and escaping symlinks resolve as if the checkout were the root.
+cd ${test_tmpdir}
+rm -rf symlink-root-base symlink-root-ext co-dir
+mkdir -p symlink-root-base/usr/lib symlink-root-base/var/opt
+ln -s usr/lib symlink-root-base/lib
+ln -s /var/opt symlink-root-base/opt
+ln -s ../../../usr/lib symlink-root-base/escape
+mkdir -p symlink-root-ext/lib/sub symlink-root-ext/opt symlink-root-ext/escape
+echo lib > symlink-root-ext/lib/sub/lib.txt
+echo opt > symlink-root-ext/opt/opt.txt
+echo escape > symlink-root-ext/escape/escape.txt
+$OSTREE --repo=repo commit ${COMMIT_ARGS} -b symlink-root-base --tree=dir=symlink-root-base
+$OSTREE --repo=repo commit ${COMMIT_ARGS} -b symlink-root-ext --tree=dir=symlink-root-ext
+for mode in --union --union-add; do
+    rm -rf co-dir
+    $OSTREE --repo=repo checkout -U symlink-root-base co-dir
+    $OSTREE --repo=repo checkout -U ${mode} symlink-root-ext co-dir
+    assert_symlink_has_content co-dir/lib usr/lib
+    assert_symlink_has_content co-dir/opt /var/opt
+    assert_file_has_content co-dir/usr/lib/sub/lib.txt lib
+    assert_file_has_content co-dir/var/opt/opt.txt opt
+    assert_file_has_content co-dir/usr/lib/escape.txt escape
+done
+rm -rf symlink-root-base symlink-root-ext co-dir
+echo "ok checkout union follows symlinks within root"
 
 cd ${test_tmpdir}
 rm -rf test2-checkout

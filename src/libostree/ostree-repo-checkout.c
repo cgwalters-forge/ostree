@@ -25,7 +25,11 @@
 #include <gio/gfiledescriptorbased.h>
 #include <gio/gunixoutputstream.h>
 #include <glib-unix.h>
+#include <sys/syscall.h>
 #include <sys/xattr.h>
+#ifdef HAVE_LINUX_OPENAT2_H
+#include <linux/openat2.h>
+#endif
 
 #include "ostree-core-private.h"
 #include "ostree-repo-file.h"
@@ -46,9 +50,10 @@
 /* Per-checkout call state/caching */
 typedef struct
 {
-  GString *path_buf;         /* buffer for real path if filtering enabled */
+  GString *path_buf;         /* path from the checkout root, starting with / */
   GString *selabel_path_buf; /* buffer for selinux path if labeling enabled; this may be
                                 the same buffer as path_buf */
+  int root_dfd;              /* borrowed fd for the root of the checkout, or -1 */
 } CheckoutState;
 
 static void
@@ -969,6 +974,38 @@ pop_path_element (OstreeRepoCheckoutAtOptions *options, CheckoutState *state, co
     g_string_truncate (state->selabel_path_buf, state->selabel_path_buf->len - n);
 }
 
+/* Open the directory at @path, resolving all symlinks (including absolute
+ * ones and `..`) as if @root_dfd were the root directory, so that the result
+ * can never be outside of @root_dfd.
+ */
+static gboolean
+opendir_in_root (int root_dfd, const char *path, int *out_dfd, GError **error)
+{
+#if defined(HAVE_LINUX_OPENAT2_H) && defined(SYS_openat2)
+  struct open_how how = {
+    .flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOCTTY,
+    .resolve = RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS,
+  };
+  /* The kernel returns EAGAIN if a concurrent rename may have raced with
+   * resolving `..`; retry a bounded number of times.
+   */
+  const guint max_attempts = 32;
+  int fd = -1;
+  for (guint i = 0; i < max_attempts; i++)
+    {
+      fd = TEMP_FAILURE_RETRY (syscall (SYS_openat2, root_dfd, path, &how, sizeof (how)));
+      if (fd >= 0 || errno != EAGAIN)
+        break;
+    }
+  if (fd < 0)
+    return glnx_throw_errno_prefix (error, "Following existing symlink %s: openat2", path);
+  *out_dfd = fd;
+  return TRUE;
+#else
+  return glnx_throw (error, "Cannot safely follow symlink %s: openat2() is not available", path);
+#endif
+}
+
 /*
  * checkout_tree_at:
  * @self: Repo
@@ -992,6 +1029,7 @@ checkout_tree_at_recurse (OstreeRepo *self, OstreeRepoCheckoutAtOptions *options
                           const char *dirmeta_checksum, GCancellable *cancellable, GError **error)
 {
   gboolean did_exist = FALSE;
+  gboolean follow_symlink_in_root = FALSE;
   gboolean is_opaque_whiteout = FALSE;
   const gboolean sepolicy_enabled = options->sepolicy && !self->disable_xattrs;
   g_autoptr (GVariant) dirtree = NULL;
@@ -1106,15 +1144,45 @@ checkout_tree_at_recurse (OstreeRepo *self, OstreeRepoCheckoutAtOptions *options
           case OSTREE_REPO_CHECKOUT_OVERWRITE_UNION_FILES:
           case OSTREE_REPO_CHECKOUT_OVERWRITE_ADD_FILES:
           case OSTREE_REPO_CHECKOUT_OVERWRITE_UNION_IDENTICAL:
-            did_exist = TRUE;
+            {
+              /* The existing entry may be a symlink, either a legitimate one
+               * such as /lib -> usr/lib, or one from a previous union
+               * checkout of a malicious commit.  Below we follow it only
+               * within the root of the checkout, so content can never be
+               * written outside of it.
+               */
+              struct stat existing_stbuf;
+              if (!glnx_fstatat (destination_parent_fd, destination_name, &existing_stbuf,
+                                 AT_SYMLINK_NOFOLLOW, error))
+                return FALSE;
+              if (S_ISLNK (existing_stbuf.st_mode))
+                follow_symlink_in_root = TRUE;
+              else if (!S_ISDIR (existing_stbuf.st_mode))
+                return glnx_throw (error,
+                                   "Refusing to overwrite non-directory '%s' with a directory",
+                                   destination_name);
+              did_exist = TRUE;
+            }
             break;
           }
       }
   }
 
+  /* The root of the checkout was chosen by the caller, so follow a symlink
+   * there as usual; below it, only follow symlinks within the root.
+   */
+  const gboolean is_root = state->root_dfd == -1;
   glnx_autofd int destination_dfd = -1;
-  if (!glnx_opendirat (destination_parent_fd, destination_name, TRUE, &destination_dfd, error))
+  if (follow_symlink_in_root && !is_root)
+    {
+      if (!opendir_in_root (state->root_dfd, state->path_buf->str, &destination_dfd, error))
+        return FALSE;
+    }
+  else if (!glnx_opendirat (destination_parent_fd, destination_name, is_root, &destination_dfd,
+                            error))
     return FALSE;
+  if (is_root)
+    state->root_dfd = destination_dfd;
 
   struct stat repo_dfd_stat;
   if (fstat (self->repo_dir_fd, &repo_dfd_stat) < 0)
@@ -1383,11 +1451,9 @@ checkout_tree_at (OstreeRepo *self, OstreeRepoCheckoutAtOptions *options, int de
                   GCancellable *cancellable, GError **error)
 {
   g_auto (CheckoutState) state = {
-    0,
+    .path_buf = g_string_new ("/"),
+    .root_dfd = -1,
   };
-
-  if (options->filter)
-    state.path_buf = g_string_new ("/");
 
   /* If SELinux labeling is enabled, we need to keep track of the full path string */
   if (options->sepolicy)
@@ -1396,7 +1462,7 @@ checkout_tree_at (OstreeRepo *self, OstreeRepoCheckoutAtOptions *options, int de
       g_assert (options->force_copy);
 
       const char *prefix = options->sepolicy_prefix ?: options->subpath;
-      if (g_str_equal (prefix, "/") && state.path_buf)
+      if (g_str_equal (prefix, "/"))
         {
           /* just use the same scratchpad if we can */
           state.selabel_path_buf = state.path_buf;
