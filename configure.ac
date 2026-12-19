@@ -367,6 +367,8 @@ AC_CHECK_HEADERS([linux/fsverity.h])
 AS_IF([test x$ac_cv_header_linux_fsverity_h = xyes ],
   [OSTREE_FEATURES="$OSTREE_FEATURES ex-fsverity"])
 
+AC_CHECK_HEADERS([linux/openat2.h])
+
 # check for gtk-doc
 m4_ifdef([GTK_DOC_CHECK], [
 GTK_DOC_CHECK([1.15], [--flavour no-tmpl])
